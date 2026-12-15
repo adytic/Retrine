@@ -1,0 +1,185 @@
+name: Upstream watchdog
+
+on:
+  schedule:
+    # Setiap 6 jam (UTC): 07:17, 13:17, 19:17, 01:17 WIB.
+    - cron: "17 0,6,12,18 * * *"
+  workflow_dispatch:
+    inputs:
+      auto_build:
+        description: "Build IPA setelah sync (butuh secret SPOTIFY_IPA_URL)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: upstream-watchdog
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Watchdog ini hanya untuk fork adytic/Retrine.
+    if: github.repository == 'adytic/Retrine'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UPSTREAM_REPO: oneulddu/Retrine
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: main
+      # Opsional: PAT/fine-grained token dengan akses Contents, Actions,
+      # Issues, dan Workflows. Dibutuhkan bila update upstream menyentuh
+      # file .github/workflows/*, karena GITHUB_TOKEN tidak boleh
+      # mendorong perubahan workflow.
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Cek dan sync upstream
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          write_outputs() {
+            {
+              echo "status=$1"
+              echo "upstream_sha=${2:-}"
+              echo "new_commits=${3:-0}"
+              echo "reason=${4:-}"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream \
+            "${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+
+          upstream_sha="$(git rev-parse "refs/remotes/upstream/${UPSTREAM_BRANCH}")"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            write_outputs "no_update" "$upstream_sha" "0" ""
+            echo "Fork sudah memuat upstream \`$upstream_sha\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          new_commits="$(git rev-list --count "HEAD..$upstream_sha")"
+
+          if ! git merge --no-edit "$upstream_sha"; then
+            git merge --abort || true
+            write_outputs "failed" "$upstream_sha" "$new_commits" "merge_conflict"
+            exit 0
+          fi
+
+          if ! git push origin "HEAD:${TARGET_BRANCH}"; then
+            write_outputs "failed" "$upstream_sha" "$new_commits" "push_failed"
+            exit 0
+          fi
+
+          write_outputs "updated" "$upstream_sha" "$new_commits" ""
+          echo "Fork disync ke upstream \`$upstream_sha\` ($new_commits commit baru)." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger build IPA (opsional)
+        if: >-
+          steps.sync.outputs.status != 'failed' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.auto_build) ||
+          (steps.sync.outputs.status == 'updated' &&
+          vars.RETRINE_AUTO_BUILD == 'true'))
+        shell: bash
+        env:
+          IPA_URL: ${{ secrets.SPOTIFY_IPA_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$IPA_URL" ]; then
+            echo "::warning::Secret SPOTIFY_IPA_URL belum diisi, build dilewati."
+            exit 0
+          fi
+          gh workflow run build-ipa.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$TARGET_BRANCH" \
+            -f ipa_url="$IPA_URL" \
+            -f upload_method=artifacts \
+            -F remove_plugins=true \
+            -F enable_wireguard=false \
+            -F enable_pixie=true \
+            -f bundle_id=app.retrine.player \
+            -f runner=macos-latest
+
+      - name: Buat atau update issue notifikasi
+        if: >-
+          steps.sync.outputs.status == 'updated' ||
+          steps.sync.outputs.status == 'failed' ||
+          failure()
+        shell: bash
+        env:
+          STATUS: ${{ steps.sync.outputs.status }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          NEW_COMMITS: ${{ steps.sync.outputs.new_commits }}
+          REASON: ${{ steps.sync.outputs.reason }}
+        run: |
+          set -euo pipefail
+
+          title="[watchdog] Update upstream Retrine"
+          body_file="$(mktemp)"
+
+          {
+            echo "Watchdog upstream Retrine: **${STATUS:-failed}**"
+            echo
+            if [ -n "${UPSTREAM_SHA:-}" ]; then
+              echo "- Upstream: https://github.com/${UPSTREAM_REPO}/commit/${UPSTREAM_SHA}"
+              echo "- Commit baru: ${NEW_COMMITS:-0}"
+            fi
+            if [ "$STATUS" = "updated" ]; then
+              echo "- Fork \`main\` sudah disync otomatis."
+              echo "- Build IPA: https://github.com/${GITHUB_REPOSITORY}/actions/workflows/build-ipa.yml"
+              echo
+              echo "Jalankan build manual, atau aktifkan auto-build dengan variable"
+              echo "\`RETRINE_AUTO_BUILD=true\` dan secret \`SPOTIFY_IPA_URL\`."
+            elif [ "$REASON" = "merge_conflict" ]; then
+              echo "- Sync gagal: merge conflict. Sync manual diperlukan."
+            elif [ "$REASON" = "push_failed" ]; then
+              echo "- Sync gagal saat push. Bila update upstream menyentuh"
+              echo "  \`.github/workflows/*\`, tambahkan secret \`UPSTREAM_SYNC_TOKEN\`"
+              echo "  (token dengan izin Contents, Actions, Issues, dan Workflows)."
+            else
+              echo "- Watchdog gagal sebelum sync selesai. Cek log run ini:"
+              echo "  https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            fi
+          } > "$body_file"
+
+          issue_number="$(
+            gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --limit 100 \
+              --json number,title \
+              --jq ".[] | select(.title == \"$title\") | .number" |
+              head -n 1
+          )"
+
+          if [ -n "$issue_number" ]; then
+            gh issue comment "$issue_number" \
+              --repo "$GITHUB_REPOSITORY" \
+              --body-file "$body_file"
+          else
+            gh issue create \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$title" \
+              --body-file "$body_file"
+          fi
+
+      - name: Tandai run gagal bila sync gagal
+        if: steps.sync.outputs.status == 'failed'
+        shell: bash
+        run: |
+          echo "::error::Sync upstream gagal (${{ steps.sync.outputs.reason }}). Lihat issue watchdog."
+          exit 1
